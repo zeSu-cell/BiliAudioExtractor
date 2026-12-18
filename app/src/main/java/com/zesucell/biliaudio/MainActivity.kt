@@ -2,12 +2,15 @@ package com.zesucell.biliaudio
 
 import android.app.Activity
 import android.content.Intent
+import android.content.ContentValues
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Bundle
+import android.os.Build
+import android.provider.MediaStore
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -51,6 +54,16 @@ class MainActivity : Activity() {
         }
         root.addView(linkInput, matchWidth())
         root.addView(Button(this).apply {
+            text = "粘贴剪贴板链接"
+            setOnClickListener {
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val clip = clipboard.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    linkInput.setText(clip.getItemAt(0).coerceToText(this@MainActivity).toString())
+                } else Toast.makeText(this@MainActivity, "剪贴板没有链接", Toast.LENGTH_SHORT).show()
+            }
+        }, matchWidth())
+        root.addView(Button(this).apply {
             text = "识别视频信息"
             setOnClickListener { identifyVideo() }
         }, matchWidth())
@@ -71,7 +84,7 @@ class MainActivity : Activity() {
             }
         }, matchWidth())
         root.addView(TextView(this).apply {
-            text = "本地文件处理：选择你有权处理的视频，提取其中已有的 AAC 音轨。"
+            text = "音频提取：目前不能直接下载 B 站链接。请先通过平台允许的方式取得你有权处理的视频文件，再从本地导入。支持提取其中已有的 AAC 音轨，并保存到手机音乐目录。"
             textSize = 14f
             setPadding(0, 24, 0, 10)
         })
@@ -186,8 +199,9 @@ class MainActivity : Activity() {
                 try {
                     val output = extractAac(uri)
                     runOnUiThread {
-                        status.text = "提取完成：${output.absolutePath}"
-                        Toast.makeText(this, "已保存到应用专属 Music 文件夹", Toast.LENGTH_LONG).show()
+                        status.text = "提取完成，已保存到音乐目录：${output.lastPathSegment}"
+                        Toast.makeText(this, "音频已保存到 Music/BiliAudioExtractor", Toast.LENGTH_LONG).show()
+                        showShareButton(output)
                     }
                 } catch (e: Exception) {
                     runOnUiThread { status.text = "提取失败：${e.message ?: "文件不支持或没有 AAC 音轨"}" }
@@ -196,7 +210,25 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun extractAac(uri: Uri): File {
+    private fun showShareButton(audioUri: Uri) {
+        val share = Button(this).apply {
+            text = "分享 / 发送提取的音频"
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "audio/mp4"
+                    putExtra(Intent.EXTRA_STREAM, audioUri)
+                    clipData = android.content.ClipData.newUri(contentResolver, "提取的音频", audioUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(intent, "分享音频"))
+            }
+        }
+        (status.parent as? LinearLayout)?.let { parent ->
+            if (share.parent == null) parent.addView(share, matchWidth())
+        }
+    }
+
+    private fun extractAac(uri: Uri): Uri {
         val extractor = MediaExtractor()
         extractor.setDataSource(this, uri, null)
         var audioTrack = -1
@@ -211,31 +243,63 @@ class MainActivity : Activity() {
         }
         if (audioTrack < 0 || audioFormat == null) {
             extractor.release()
-            throw IllegalArgumentException("没有找到 AAC 音轨")
+            throw IllegalArgumentException("没有找到 AAC 音轨；当前版本仅支持 AAC")
         }
         extractor.selectTrack(audioTrack)
-        val dir = getExternalFilesDir("Music") ?: filesDir
-        val output = File(dir, "audio_${System.currentTimeMillis()}.m4a")
-        val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        try {
-            val outTrack = muxer.addTrack(audioFormat)
-            muxer.start()
-            val buffer = ByteBuffer.allocate(1024 * 1024)
-            val info = MediaCodec.BufferInfo()
-            while (true) {
-                info.offset = 0
-                info.size = extractor.readSampleData(buffer, 0)
-                if (info.size < 0) break
-                info.presentationTimeUs = extractor.sampleTime
-                info.flags = extractor.sampleFlags
-                muxer.writeSampleData(outTrack, buffer, info)
-                extractor.advance()
+
+        val fileName = "BiliAudio_" + System.currentTimeMillis() + ".m4a"
+        val values = ContentValues().apply {
+            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/BiliAudioExtractor")
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
-            muxer.stop()
+        }
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val outputUri = contentResolver.insert(collection, values)
+            ?: throw IllegalStateException("无法在音乐目录创建文件")
+        var muxer: MediaMuxer? = null
+        var started = false
+        try {
+            val descriptor = contentResolver.openFileDescriptor(outputUri, "w")
+                ?: throw IllegalStateException("无法写入音频文件")
+            descriptor.use { pfd ->
+                muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                val outTrack = muxer!!.addTrack(audioFormat)
+                muxer!!.start()
+                started = true
+                val buffer = ByteBuffer.allocate(1024 * 1024)
+                val info = MediaCodec.BufferInfo()
+                var samples = 0
+                while (true) {
+                    info.offset = 0
+                    info.size = extractor.readSampleData(buffer, 0)
+                    if (info.size < 0) break
+                    info.presentationTimeUs = extractor.sampleTime
+                    info.flags = extractor.sampleFlags
+                    muxer!!.writeSampleData(outTrack, buffer, info)
+                    samples++
+                    extractor.advance()
+                }
+                if (samples == 0) throw IllegalArgumentException("音轨没有可提取的数据")
+                muxer!!.stop()
+                started = false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }
+                contentResolver.update(outputUri, done, null, null)
+            }
+            return outputUri
+        } catch (e: Exception) {
+            try { if (started) muxer?.stop() } catch (_: Exception) {}
+            contentResolver.delete(outputUri, null, null)
+            throw e
         } finally {
-            muxer.release()
+            muxer?.release()
             extractor.release()
         }
-        return output
     }
 }
