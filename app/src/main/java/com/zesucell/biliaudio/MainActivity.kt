@@ -84,12 +84,16 @@ class MainActivity : Activity() {
             }
         }, matchWidth())
         root.addView(TextView(this).apply {
-            text = "音频提取：目前不能直接下载 B 站链接。请先通过平台允许的方式取得你有权处理的视频文件，再从本地导入。支持提取其中已有的 AAC 音轨，并保存到手机音乐目录。"
+            text = "尝试获取公开可访问视频的完整音轨，保存为 M4A。仅处理你有权使用且平台允许访问的内容；不绕过登录、会员或访问限制。"
             textSize = 14f
             setPadding(0, 24, 0, 10)
         })
         root.addView(Button(this).apply {
-            text = "选择本地视频并提取音频"
+            text = "获取完整音频并保存为 M4A"
+            setOnClickListener { downloadPublicAudio() }
+        }, matchWidth())
+        root.addView(Button(this).apply {
+            text = "从本地视频提取 AAC 音轨"
             setOnClickListener {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -156,6 +160,98 @@ class MainActivity : Activity() {
                 }
             }
         }.start()
+    }
+
+    private fun downloadPublicAudio() {
+        val raw = linkInput.text.toString().trim()
+        if (raw.isEmpty()) { linkInput.error = "请先粘贴 B 站视频链接"; return }
+        val normalized = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
+        val uri = Uri.parse(normalized)
+        val host = uri.host?.lowercase()
+        if (host != "b23.tv" && host != "bilibili.com" && host?.endsWith(".bilibili.com") != true) {
+            linkInput.error = "请输入有效的 B 站链接"; return
+        }
+        status.text = "正在尝试获取公开音频流…"
+        Thread {
+            try {
+                val finalUrl = resolveUrl(normalized)
+                val finalUri = Uri.parse(finalUrl)
+                val bvid = Regex("(?i)/video/(BV[0-9A-Za-z]+)").find(finalUri.path ?: "")?.groupValues?.get(1)
+                val aid = Regex("(?i)/video/av([0-9]+)").find(finalUri.path ?: "")?.groupValues?.get(1)
+                if (bvid == null && aid == null) throw IllegalArgumentException("没有识别到 BV 或 av 视频编号")
+                val viewApi = if (bvid != null) "https://api.bilibili.com/x/web-interface/view?bvid=$bvid" else "https://api.bilibili.com/x/web-interface/view?aid=$aid"
+                val viewJson = JSONObject(httpGet(viewApi))
+                if (viewJson.optInt("code", -1) != 0) throw IllegalStateException(viewJson.optString("message", "公开视频信息不可用"))
+                val data = viewJson.getJSONObject("data")
+                val cid = data.optLong("cid")
+                if (cid <= 0) throw IllegalStateException("未能取得视频分 P 信息")
+                val playApi = "https://api.bilibili.com/x/player/playurl?cid=$cid&qn=80&fnval=16&fourk=0" + if (bvid != null) "&bvid=$bvid" else "&avid=$aid"
+                val playJson = JSONObject(httpGet(playApi))
+                if (playJson.optInt("code", -1) != 0) throw IllegalStateException("平台未提供可直接访问的音频流：" + playJson.optString("message", "接口拒绝访问"))
+                val audioArray = playJson.optJSONObject("data")?.optJSONObject("dash")?.optJSONArray("audio")
+                    ?: throw IllegalStateException("该视频未返回可用音频流，可能需要平台授权或当前接口不支持")
+                if (audioArray.length() == 0) throw IllegalStateException("没有可用音频流")
+                val audio = audioArray.getJSONObject(0)
+                val audioUrl = audio.optString("baseUrl").ifBlank { audio.optString("base_url") }
+                if (audioUrl.isBlank()) throw IllegalStateException("音频地址为空")
+                val output = saveAudioStream(audioUrl)
+                runOnUiThread {
+                    status.text = "音频已保存为 M4A：Music/BiliAudioExtractor"
+                    Toast.makeText(this, "音频保存成功", Toast.LENGTH_LONG).show()
+                    showShareButton(output)
+                }
+            } catch (e: Exception) {
+                runOnUiThread { status.text = "未能直接获取音频：${e.message ?: "接口或网络不可用"}。可尝试本地导入你有权处理的视频。" }
+            }
+        }.start()
+    }
+
+    private fun saveAudioStream(audioUrl: String): Uri {
+        val fileName = "BiliAudio_" + System.currentTimeMillis() + ".m4a"
+        val values = ContentValues().apply {
+            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/BiliAudioExtractor")
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
+            }
+        }
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val outputUri = contentResolver.insert(collection, values) ?: throw IllegalStateException("无法在音乐目录创建文件")
+        try {
+            val connection = URL(audioUrl).openConnection() as HttpURLConnection
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+            connection.setRequestProperty("Referer", "https://www.bilibili.com/")
+            connection.connect()
+            if (connection.responseCode !in 200..299) throw IllegalStateException("音频流请求失败（HTTP ${connection.responseCode}）")
+            val input = connection.inputStream
+            val output = contentResolver.openOutputStream(outputUri, "w") ?: throw IllegalStateException("无法写入音频文件")
+            var total = 0L
+            input.use { source ->
+                output.use { sink ->
+                    val buffer = ByteArray(65536)
+                    while (true) {
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        sink.write(buffer, 0, count)
+                        total += count
+                    }
+                    sink.flush()
+                }
+            }
+            connection.disconnect()
+            if (total == 0L) throw IllegalStateException("下载到的音频数据为空")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }
+                contentResolver.update(outputUri, done, null, null)
+            }
+            return outputUri
+        } catch (e: Exception) {
+            contentResolver.delete(outputUri, null, null)
+            throw e
+        }
     }
 
     private fun resolveUrl(value: String): String {
